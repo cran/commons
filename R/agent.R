@@ -274,11 +274,13 @@ Commons <- R6::R6Class(
       sources <- state$sources
       private$commons_obj <- commons
       private$sources <- sources
-      private$context_layer <- state$context_layer
+      # Read from the sources as they are now: a semantic model read since
+      # the commons object was built adds members and context.
+      private$context_layer <- commons_context_layer(state)
       private$first_touch <- new.env(parent = emptyenv())
       private$definitions <- state$definitions
-      private$semantic_models <- state$semantic_models
-      private$calculations <- state$calculations
+      private$semantic_models <- semantic_models_registry(sources)
+      private$calculations <- calculations_registry(sources)
       private$registry <- state$registry
       private$fn_sources <- state$fn_sources
       private$measure_provenance <- state$measure_provenance
@@ -447,9 +449,8 @@ Commons <- R6::R6Class(
 
       # Always project citations so reserved model markup cannot reach the browser.
       coro::async_generator(function() {
-        span <- NULL
         if (tracing) {
-          span <- local_conversation_turn_span(user = user)
+          local_conversation_turn_span(user = user)
         }
         scanner <- citation_scanner(
           corpus,
@@ -508,13 +509,6 @@ Commons <- R6::R6Class(
             yield(if (as_content) ellmer::ContentText(gap) else gap)
           }
         }
-        replace_turns(project_turns_display(
-          self$get_turns(),
-          from_index,
-          corpus,
-          artifact_store
-        ))
-
         decisions <- scanner$decisions()
         verified <- any(vapply(
           decisions,
@@ -528,21 +522,6 @@ Commons <- R6::R6Class(
         )
 
         if (tracing) {
-          # An absent provenance tag must not suppress the citation audit record.
-          if (!is.na(tag)) {
-            tryCatch(
-              commons_span_set_attribute(span, "commons.provenance.tag", tag),
-              error = function(err) NULL
-            )
-          }
-          tryCatch(
-            commons_span_set_attribute(
-              span,
-              "commons.citation.candidates",
-              jsonlite::toJSON(decisions, auto_unbox = TRUE)
-            ),
-            error = function(err) NULL
-          )
           tryCatch(
             record_provenance_span(tag, decisions),
             error = function(err) NULL
@@ -556,6 +535,13 @@ Commons <- R6::R6Class(
           display_tag <- NA_character_
         }
         aside <- provenance_aside(display_tag)
+        replace_turns(project_turns_display(
+          turns,
+          from_index,
+          corpus,
+          artifact_store,
+          aside = aside
+        ))
         if (nzchar(aside)) {
           yield(if (as_content) ellmer::ContentText(aside) else aside)
         }
@@ -683,7 +669,7 @@ check_trusted_tools <- function(tools) {
     c(
       "{.code mode = \"trusted only\"} needs at least one trusted
        calculation.",
-      i = "Add measures to {.arg semantic_layer}, governed metric
+      i = "Add measures to {.arg semantic_layer}, trusted metric
            definitions to a data dictionary, or a warehouse semantic model."
     ),
     call = NULL

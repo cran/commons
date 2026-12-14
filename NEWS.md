@@ -1,3 +1,11 @@
+# commons 0.2.1
+
+* Trust badges now show more reliably across conversation refreshes, reloads, and shares (#581).
+
+* Adjacent code cells in a document share one "Code" fold, in the drawer and in shared copies (#542).
+
+* `trajectory_read()` now refuses a project's deployment record unless it names `CONNECT_SERVER` or, when that is unset, a server registered with rsconnect (#550).
+
 # commons 0.2.0
 
 commons 0.2.0 introduces three big features in addition to a number of minor improvements and big fixes.

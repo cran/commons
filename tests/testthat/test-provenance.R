@@ -105,7 +105,8 @@ test_that("provenance_display uses R display copy", {
 })
 
 test_that("provenance_aside matches the shared fixture", {
-  cases <- shared_fixture("provenance")$provenance_aside$cases
+  fixture <- shared_fixture("provenance")$provenance_aside
+  cases <- fixture$cases
   # An empty fixture would make the loop below vacuously succeed.
   expect_gt(length(cases), 0)
 
@@ -118,11 +119,8 @@ test_that("provenance_aside matches the shared fixture", {
       next
     }
     entry <- provenance_display[[tag]]
-    expect_match(
-      aside,
-      paste0('^<shiny-aside label="', entry$label, '"'),
-      info = case$name
-    )
+    prefix <- paste0(fixture$leading, '<shiny-aside label="', entry$label, '"')
+    expect_identical(substr(aside, 1, nchar(prefix)), prefix, info = case$name)
     expect_match(aside, entry$body, fixed = TRUE, info = case$name)
   }
 })
@@ -145,4 +143,27 @@ test_that("the rendered marker carries its icon from the asset bundle", {
   expect_no_match(trusted, "data:image", fixed = TRUE)
   expect_no_match(untrusted, "data:image", fixed = TRUE)
   expect_match(trusted, "<commons-provenance-info", fixed = TRUE)
+})
+
+test_that("saved turns show the provenance marker after the reply", {
+  aside <- provenance_aside("A")
+  turns <- list(
+    ellmer::UserTurn(list(ellmer::ContentText("How many?"))),
+    ellmer::AssistantTurn(list(ellmer::ContentText("Checking."))),
+    ellmer::UserTurn(list(ellmer::ContentText("Earlier."))),
+    ellmer::AssistantTurn(list(
+      ellmer::ContentText("There are 4."),
+      ellmer::ContentText("Done.")
+    ))
+  )
+
+  projected <- project_turns_display(turns, 3L, list(), aside = aside)
+  contents <- projected[[4]]@contents
+  expect_identical(contents[[1]], turns[[4]]@contents[[1]])
+  expect_true(S7::S7_inherits(contents[[2]], ContentProjectedText))
+  expect_identical(contents[[2]]@text, "Done.")
+  expect_identical(shinychat::contents_shinychat(contents[[2]]), paste0("Done.", aside))
+  expect_identical(projected[1:3], turns[1:3])
+
+  expect_identical(project_turns_display(turns, 3L, list()), turns)
 })

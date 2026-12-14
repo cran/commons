@@ -4,7 +4,7 @@
       tr$run_sql("SELECT COUNT(*) FROM sales WHERE {{not_a_definition}}")
     Condition
       Error in `tr$run_sql()`:
-      ! No governed definition matches `{{not_a_definition}}`.
+      ! No trusted definition matches `{{not_a_definition}}`.
       i Available definitions: `{{emea}} (sales)`, `{{big_revenue}} (sales)`, and `{{region_band}} (sales)`.
     Code
       tr$run_sql("DELETE FROM sales")
@@ -170,8 +170,8 @@
       tr$metrics("nope")
     Condition
       Error in `FUN()`:
-      ! No governed metric is named "nope".
-      i No governed metrics are defined.
+      ! No trusted metric is named "nope".
+      i No trusted metrics are defined.
 
 # commons() prints its contents and method signatures
 
@@ -182,7 +182,7 @@
       Sources: sales_db. Tables: sales.
       Measures:
         - order_count: Count orders, optionally filtered by region and a revenue ceiling.
-      Governed metrics: 3. Find them with `$search()`.
+      Trusted metrics: 1. Find them with `$search()`.
       Methods:
         $search(query)
         $measure(name, arguments = list())
@@ -190,11 +190,11 @@
         $context(query)
         $describe(table, source = NULL)
         $run_sql(query, source = NULL)
-      This object provides access to trusted code and context. Before writing
-      your own analysis code or SQL, look for existing code with `$search()`
-      and run it with `$measure()` or `$metrics()`. When none fits, check
-      `$context("your query")` for guidance on the approach. Say in your
-      answer which numbers came from trusted calculations and which didn't.
+      This object provides access to trusted code and context. Before writing your
+      own analysis code or SQL, look for existing code with `$search()` and run it
+      with `$measure()` or `$metrics()`. When none fits, check `$context("your
+      query")` for guidance on the approach. Say in your answer which numbers came
+      from trusted calculations and which didn't.
 
 # commons() prints its instructions
 
@@ -209,8 +209,8 @@
         $search(query)
         $describe(table, source = NULL)
         $run_sql(query, source = NULL)
-      This object provides access to trusted code and context. Say in your
-      answer which numbers came from trusted calculations and which didn't.
+      This object provides access to trusted code and context. Say in your answer
+      which numbers came from trusted calculations and which didn't.
 
 # commons() validates its instructions
 
@@ -231,6 +231,6 @@
         $search(query)
         $describe(table, source = NULL)
         $run_sql(query, source = NULL)
-      This object provides access to trusted code and context. Say in your
-      answer which numbers came from trusted calculations and which didn't.
+      This object provides access to trusted code and context. Say in your answer
+      which numbers came from trusted calculations and which didn't.
 

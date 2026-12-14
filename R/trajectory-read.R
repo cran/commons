@@ -16,8 +16,8 @@
 #'     rsconnect, the deployed content's traces; otherwise, the local trace
 #'     directory that [agent()] writes to.
 #'   * A Connect content GUID, a content URL (`.../content/<guid>/`), a
-#'     vanity URL (`.../content/<name>/`), or a dashboard URL
-#'     (`.../connect/#/apps/<guid>/`).
+#'     vanity URL written as `<server>/content/<name>/` for content at
+#'     `<server>/<name>/`, or a dashboard URL (`.../connect/#/apps/<guid>/`).
 #'   * A directory of OTLP NDJSON trace files (`trace-*.jsonl`).
 #' @param ... These dots are for future extensions and must be empty.
 #' @param n Keep only the `n` most recent conversations, after `from`/`to`
@@ -27,7 +27,10 @@
 #'   string in a standard format like `"2026-07-22"` or
 #'   `"2026-07-22 14:30:00"`; dates and strings are interpreted in local
 #'   time. A conversation that continues past `to` is returned with its
-#'   history as of `to`.
+#'   history as of `to`. A conversation that started before `from` is
+#'   returned with the history its latest call in the window recorded, and
+#'   its exchanges take provenance only from calls in the window, so an
+#'   exchange answered only before `from` has no record.
 #'
 #' @details
 #' Reading traces from Connect requires the `CONNECT_API_KEY` environment
@@ -35,7 +38,8 @@
 #' URL, the project's deployment record, or the sole Connect server registered
 #' with rsconnect), and editor-level access to the content: you must own it or
 #' be a collaborator. See the `share_with` argument of
-#' [agent()].
+#' [agent()]. A deployment record is used only when it names `CONNECT_SERVER`
+#' or, if that is unset, a server registered with rsconnect.
 #'
 #' @return A list of conversations, named by conversation id and ordered
 #'   oldest-first. Each conversation is a list with a `turns` field containing
@@ -163,11 +167,11 @@ parse_window_bound <- function(x) {
   NULL
 }
 
-# The `from`/`to` window and `n` limit are passed down to Connect so a
-# filtered read doesn't transfer the whole trace store. The server-side
-# `from` filter can still drop ancestor spans (see connect_window_param()),
-# severing turn-ancestor resolution; when that happens, refetch without
-# `from`.
+# The `from`/`to` window is passed down to Connect, and `n` stops the read
+# early, so a filtered read doesn't transfer the whole trace store. The
+# server-side `from` filter can still drop ancestor spans (see
+# connect_window_param()), severing turn-ancestor resolution; when that
+# happens, refetch without `from`.
 read_connect_spans <- function(
   client,
   guid,
@@ -176,6 +180,7 @@ read_connect_spans <- function(
   to,
   call = rlang::caller_env()
 ) {
+  check_connect_read_version(client, call)
   spans <- fetch_connect_spans(client, guid, from, n, from, to, call)
   if (
     !is.null(from) && has_severed_ancestry(filter_chat_spans(spans, from, to))
@@ -205,25 +210,90 @@ fetch_connect_spans <- function(
 }
 
 # Builds connect_trace_lines()'s early-stop check: TRUE once the lines
-# fetched so far reconstruct `n` complete conversations in the window.
+# fetched so far hold the `n` latest conversations in the window whole. A
+# conversation is whole once the lines reach its first question. Connect sorts
+# lines newest first by the start time of each line's first span, and one line
+# can hold spans of several conversations, so a line not yet read can still
+# hold a later chat span. The check also waits for a line that sorts an hour
+# (`connect_from_pad`) before the conversations' earliest chat span. That
+# assumes a span lasts at most an hour, as the `from` pushdown does.
 enough_trace_lines <- function(n, from, to) {
   state <- new.env(parent = emptyenv())
   state$spans <- list()
   state$n_seen <- 0
+  # The earliest sort time of the lines read, zero-padded.
+  state$oldest <- NULL
+  # Settled once the ancestry is intact, so each span is checked once.
+  state$gives_turns <- new.env(parent = emptyenv())
   function(lines) {
     new_lines <- lines[rlang::seq2(state$n_seen + 1, length(lines))]
     state$n_seen <- length(lines)
-    state$spans <- c(state$spans, parse_otlp_lines(new_lines))
+    parsed <- lapply(new_lines, parse_otlp_line)
+    state$spans <- c(
+      state$spans,
+      unlist(lapply(parsed, `[[`, "spans"), recursive = FALSE)
+    )
+    sort_times <- unlist(lapply(parsed, `[[`, "sort_time"))
+    if (length(sort_times) > 0) {
+      state$oldest <- min(
+        c(state$oldest, vapply(sort_times, pad_nano_time, character(1)))
+      )
+    }
     kept <- filter_chat_spans(state$spans, from, to)
     if (has_severed_ancestry(kept)) {
       return(FALSE)
     }
-    latest <- latest_chat_spans(Filter(is_chat_span, kept))
+    index <- span_index(kept)
+    chat_spans <- conversation_chat_spans(kept, index)
+    latest <- latest_chat_spans(chat_spans)
+    latest <- Filter(function(span) {
+      key <- paste(span$trace_id, span$span_id)
+      if (is.null(state$gives_turns[[key]])) {
+        state$gives_turns[[key]] <- chat_span_gives_turns(span, index)
+      }
+      state$gives_turns[[key]]
+    }, latest)
     if (length(latest) < n) {
       return(FALSE)
     }
-    sum(lengths(lapply(latest, trajectory_turns)) > 0) >= n
+    by_conversation <- chat_spans_by_conversation(chat_spans)
+    recent <- by_conversation[utils::tail(names(latest), n)]
+    if (!all(vapply(recent, reaches_first_question, logical(1)))) {
+      return(FALSE)
+    }
+    starts <- vapply(
+      unlist(recent, recursive = FALSE),
+      function(span) pad_nano_time(span$start_time),
+      character(1)
+    )
+    !is.null(state$oldest) &&
+      pad_nano_time(shift_nano_time(state$oldest, -connect_from_pad)) <=
+        min(starts)
   }
+}
+
+# Whether a chat span gives its conversation turns, as recorded or rebuilt by
+# recover_missing_input().
+chat_span_gives_turns <- function(span, index) {
+  if (length(trajectory_turns(span)) > 0) {
+    return(TRUE)
+  }
+  is.null(parse_semconv_json(span$attributes[["gen_ai.input.messages"]])) &&
+    !is.null(conversation_turn_ancestor(span, index))
+}
+
+# Whether a conversation's chat spans reach back to its first question: the
+# earliest of them, leaving out title calls, records one exchange. The spans
+# after it then hold every later exchange. Earliest is by span_time(), as
+# conversation_user() picks the span the user is read from.
+reaches_first_question <- function(chat_spans) {
+  candidates <- Filter(Negate(is_conversation_title_span), chat_spans)
+  if (length(candidates) == 0) {
+    return(FALSE)
+  }
+  times <- vapply(candidates, span_time, character(1))
+  earliest <- candidates[[order(times)[[1]]]]
+  length(split_exchanges(trajectory_turns(earliest))) == 1
 }
 
 # Chat spans emitted without message content -- capture was off, or the spans
@@ -317,8 +387,10 @@ trajectory_guid_server <- function(call = rlang::caller_env()) {
     return(server)
   }
 
-  deployment <- find_rsconnect_deployment()
+  # The GUID names the content, so which record is read needs no notice.
+  deployment <- find_rsconnect_deployment(quiet = TRUE)
   if (!is.null(deployment)) {
+    check_record_server(deployment, call)
     return(deployment$server)
   }
 
@@ -374,6 +446,7 @@ resolve_default_source <- function(call = rlang::caller_env()) {
 
   deployment <- find_rsconnect_deployment()
   if (!is.null(deployment)) {
+    check_record_server(deployment, call)
     return(list(
       kind = "connect",
       guid = deployment$guid,
@@ -405,8 +478,13 @@ content_url_guid <- function(x) {
   if (!grepl("^https?://", x)) {
     return(NULL)
   }
+  # Drop the query, but keep the fragment, where a dashboard URL names the GUID.
+  x <- sub("\\?[^#]*", "", x)
   guid <- "([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
-  match <- regmatches(x, regexec(paste0("^(.*?)/content/", guid), x))[[1]]
+  match <- regmatches(
+    x,
+    regexec(paste0("^(.*?)(?:/__api__/v1)?/content/", guid), x)
+  )[[1]]
   if (length(match) > 0) {
     return(list(server = match[2], guid = match[3]))
   }
@@ -435,8 +513,11 @@ content_vanity_url <- function(x) {
 }
 
 # Find the project's Connect deployment record (written by rsconnect under
-# rsconnect/). The record's `url` field carries the content GUID.
-find_rsconnect_deployment <- function(dir = getwd()) {
+# rsconnect/). The record's `url` field has the content GUID. Records whose
+# server is trusted, as check_record_server() decides, are preferred to the
+# others. With several records naming more than one deployment, reports which
+# one is read unless `quiet`.
+find_rsconnect_deployment <- function(dir = getwd(), quiet = FALSE) {
   files <- rsconnect_record_files(dir)
   if (length(files) == 0) {
     return(NULL)
@@ -447,20 +528,84 @@ find_rsconnect_deployment <- function(dir = getwd()) {
     return(NULL)
   }
 
-  if (length(deployments) > 1) {
-    mtimes <- vapply(
-      deployments,
-      function(dep) as.numeric(file.mtime(dep$file)),
-      numeric(1)
-    )
-    deployments <- deployments[order(mtimes, decreasing = TRUE)]
+  mtimes <- vapply(
+    deployments,
+    function(dep) as.numeric(file.mtime(dep$file)),
+    numeric(1)
+  )
+  deployments <- deployments[order(mtimes, decreasing = TRUE)]
+  servers <- vapply(
+    deployments,
+    function(dep) deployment_server_key(dep$server),
+    character(1)
+  )
+  preferred <- servers %in% trusted_server_keys()
+  chosen <- deployments[[if (any(preferred)) which(preferred)[[1]] else 1]]
+
+  keys <- paste(vapply(deployments, `[[`, character(1), "guid"), servers)
+  if (!quiet && length(unique(keys)) > 1) {
+    suffix <- ""
+    if (any(preferred) && !all(preferred)) {
+      suffix <- if (nzchar(Sys.getenv("CONNECT_SERVER"))) {
+        " that names CONNECT_SERVER"
+      } else {
+        " that names a registered Connect server"
+      }
+    }
     cli::cli_inform(
-      "Reading trajectories for the most recent deployment,
-       {.val {deployments[[1]]$name}} on {.url {deployments[[1]]$server}}."
+      "Reading trajectories for {.val {chosen$name}} ({chosen$guid}) on
+       {.url {chosen$server}}, from the most recently modified deployment
+       record{suffix}."
     )
   }
 
-  deployments[[1]]
+  chosen
+}
+
+# A record chooses where CONNECT_API_KEY is sent, so a project's record may
+# send it only to CONNECT_SERVER, or, when that is unset, to a Connect server
+# registered with rsconnect.
+check_record_server <- function(deployment, call = rlang::caller_env()) {
+  if (deployment_server_key(deployment$server) %in% trusted_server_keys()) {
+    return(invisible())
+  }
+  record <- deployment$server
+  server <- Sys.getenv("CONNECT_SERVER")
+  reason <- if (nzchar(server)) {
+    "which is not {.envvar CONNECT_SERVER} ({.url {server}})."
+  } else {
+    "which is not a registered Connect server, and {.envvar CONNECT_SERVER}
+     is not set."
+  }
+  cli::cli_abort(
+    c(
+      paste(
+        "The deployment record {.file {deployment$file}} names the Connect
+         server {.url {record}},",
+        reason
+      ),
+      i = "To read trajectories from {.url {record}}, set
+           {.envvar CONNECT_SERVER} and {.envvar CONNECT_API_KEY} for that
+           server."
+    ),
+    call = call
+  )
+}
+
+trusted_server_keys <- function() {
+  server <- Sys.getenv("CONNECT_SERVER")
+  servers <- if (nzchar(server)) server else registered_connect_servers()
+  vapply(servers, deployment_server_key, character(1), USE.NAMES = FALSE)
+}
+
+# A server URL's scheme and host are case-insensitive; the rest of it is not.
+deployment_server_key <- function(server) {
+  server <- sub("/+(__api__/*)?$", "", server)
+  parts <- regmatches(server, regexec("^([^:/]+://[^/?#]*)(.*)$", server))[[1]]
+  if (length(parts) == 0) {
+    return(server)
+  }
+  paste0(tolower(parts[[2]]), parts[[3]])
 }
 
 # Walk a few levels down looking for rsconnect/ directories rather than
@@ -557,24 +702,42 @@ local_traces_pattern <- function() {
 # [{"spans": [...]}]}]}. Malformed lines are skipped, matching Connect's own
 # reader.
 parse_otlp_lines <- function(lines) {
+  spans <- lapply(lines, function(line) parse_otlp_line(line)$spans)
+  unlist(spans, recursive = FALSE) %||% list()
+}
+
+# One line's spans, and the time Connect sorts the line by: the start time of
+# its first span, as a string of digits, or NULL when it has none.
+parse_otlp_line <- function(line) {
+  envelope <- tryCatch(
+    jsonlite::fromJSON(line, simplifyVector = FALSE),
+    error = function(err) NULL
+  )
+  if (!is.list(envelope)) {
+    return(list(spans = list(), sort_time = NULL))
+  }
   spans <- list()
-  for (line in lines) {
-    envelope <- tryCatch(
-      jsonlite::fromJSON(line, simplifyVector = FALSE),
-      error = function(err) NULL
-    )
-    if (is.null(envelope)) {
-      next
-    }
-    for (resource_spans in envelope$resourceSpans) {
-      for (scope_spans in resource_spans$scopeSpans) {
-        for (span in scope_spans$spans) {
-          spans[[length(spans) + 1]] <- otlp_span(span)
-        }
+  for (resource_spans in envelope$resourceSpans) {
+    for (scope_spans in resource_spans$scopeSpans) {
+      for (span in scope_spans$spans) {
+        spans[[length(spans) + 1]] <- otlp_span(span)
       }
     }
   }
-  spans
+  list(spans = spans, sort_time = otlp_sort_time(envelope))
+}
+
+otlp_sort_time <- function(envelope) {
+  value <- envelope
+  for (key in c("resourceSpans", "scopeSpans", "spans")) {
+    entries <- if (is.list(value)) value[[key]]
+    if (!is.list(entries) || length(entries) == 0) {
+      return(NULL)
+    }
+    value <- entries[[1]]
+  }
+  start <- if (is.list(value)) value[["startTimeUnixNano"]]
+  if (rlang::is_string(start) && grepl("^[0-9]+$", start)) start else NULL
 }
 
 otlp_span <- function(span) {
@@ -622,22 +785,27 @@ otlp_attribute_value <- function(value) {
 # Reconstruction ---------------------------------------------------------
 
 # Matches Connect's own from/to filter: span start time, `from` inclusive,
-# `to` exclusive. Only chat spans are filtered; parent spans must survive
-# regardless, since they carry the conversation ids that group the rest.
+# `to` exclusive. Provider SDK records are dropped too, and are found in all of
+# `spans`, before the window applies. The window could drop chatlas's chat span
+# and keep the record below it, which would then look like a request of its
+# own. Spans of other kinds all stay.
 filter_chat_spans <- function(spans, from, to) {
-  if (is.null(from) && is.null(to)) {
-    return(spans)
-  }
   from_key <- if (!is.null(from)) pad_nano_time(posixct_nanos(from))
   to_key <- if (!is.null(to)) pad_nano_time(posixct_nanos(to))
-  Filter(
-    function(span) {
-      if (!is_chat_span(span)) {
-        return(TRUE)
-      }
-      start <- pad_nano_time(span$start_time)
+  kept <- new.env(hash = TRUE, parent = emptyenv())
+  for (span in conversation_chat_spans(spans, span_index(spans))) {
+    start <- pad_nano_time(span$start_time)
+    if (
       (is.null(from_key) || start >= from_key) &&
         (is.null(to_key) || start < to_key)
+    ) {
+      assign(paste(span$trace_id, span$span_id), TRUE, envir = kept)
+    }
+  }
+  Filter(
+    function(span) {
+      key <- paste(span$trace_id, span$span_id)
+      !is_chat_span(span) || exists(key, envir = kept, inherits = FALSE)
     },
     spans
   )
@@ -645,6 +813,45 @@ filter_chat_spans <- function(spans, from, to) {
 
 is_chat_span <- function(span) {
   identical(span$attributes[["gen_ai.operation.name"]], "chat")
+}
+
+# The chat spans that record an agent's requests, without provider SDK records.
+# chatlas makes its chat span current while it sends a request, so a provider
+# SDK that also traces the request records its own chat span below chatlas's.
+# Walking up its parents, a chat span is such a record when it reaches another
+# chat span before a turn span or a missing parent. A turn span starts a nested
+# agent, whose requests count. ellmer sends its requests with httr2, which
+# records no chat spans.
+conversation_chat_spans <- function(spans, index) {
+  chat_spans <- Filter(is_chat_span, spans)
+  chat_keys <- new.env(hash = TRUE, parent = emptyenv())
+  for (span in chat_spans) {
+    assign(paste(span$trace_id, span$span_id), TRUE, envir = chat_keys)
+  }
+  Filter(function(span) !below_chat_span(span, index, chat_keys), chat_spans)
+}
+
+# Whether `span` is a provider SDK record, by the walk that
+# `conversation_chat_spans()` describes. The step limit ends a cycle.
+below_chat_span <- function(span, index, chat_keys) {
+  current <- span
+  for (i in seq_len(length(index))) {
+    if (
+      identical(current$name, "commons_conversation_turn") ||
+        !nzchar(current$parent_span_id)
+    ) {
+      return(FALSE)
+    }
+    key <- paste(span$trace_id, current$parent_span_id)
+    if (exists(key, envir = chat_keys, inherits = FALSE)) {
+      return(TRUE)
+    }
+    current <- index[[key]]
+    if (is.null(current)) {
+      return(FALSE)
+    }
+  }
+  FALSE
 }
 
 split_exchanges <- function(turns) {
@@ -770,7 +977,7 @@ posixct_nanos <- function(time) {
 # input history to be omitted.
 build_trajectories <- function(spans) {
   index <- span_index(spans)
-  chat_spans <- Filter(is_chat_span, spans)
+  chat_spans <- conversation_chat_spans(spans, index)
   if (length(chat_spans) == 0) {
     return(list())
   }
@@ -1247,6 +1454,14 @@ has_severed_ancestry <- function(spans) {
 span_time <- function(span) {
   time <- if (nzchar(span$end_time)) span$end_time else span$start_time
   pad_nano_time(time)
+}
+
+# A Unix-nano timestamp moved by whole `seconds`. The seconds are shifted on
+# their own, since a double cannot hold the full timestamp exactly.
+shift_nano_time <- function(time, seconds) {
+  time <- pad_nano_time(time)
+  whole <- as.numeric(substr(time, 1, 23)) + seconds
+  paste0(sprintf("%.0f", whole), substr(time, 24, 32))
 }
 
 # Unix-nano timestamps overflow doubles, so compare them as zero-padded

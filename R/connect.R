@@ -59,6 +59,7 @@ connect_vanity_guid <- function(
   call = rlang::caller_env()
 ) {
   page_number <- 1L
+  seen <- 0L
   repeat {
     body <- connect_req(client, "search", "content") |>
       httr2::req_url_query(
@@ -82,7 +83,13 @@ connect_vanity_guid <- function(
         return(results$guid[which(matches)[[1]]])
       }
     }
-    if (is.null(body$total) || page_number >= body$total) {
+    # Connect's total is the number of matching results across all pages.
+    count <- if (is.data.frame(results)) nrow(results) else length(results)
+    seen <- seen + count
+    total <- body$total
+    if (
+      !is.numeric(total) || length(total) != 1 || count == 0 || seen >= total
+    ) {
       break
     }
     page_number <- page_number + 1L
@@ -103,11 +110,12 @@ normalize_connect_url <- function(x) {
   utils::URLdecode(sub("/+$", "", x))
 }
 
-# Fetch trace rows for a content item as raw OTLP NDJSON lines, paging until
-# the X-Total-Count header is exhausted. On servers with a single trace store,
-# `enough(lines)` can stop paging early.
-# Connect returns rows newest-first by span start time and filters `from`/`to`
-# on span start time over `[from, to)`.
+# Fetch trace rows for a content item as raw OTLP NDJSON lines: the content's
+# `traces` store, paged until the X-Total-Count header is exhausted, then each
+# job's own store. Once `enough(lines)` is TRUE after a page of the `traces`
+# store, the read stops, before the job stores.
+# Connect returns rows newest-first by the start time of each row's first
+# span, and filters `from`/`to` on that time over `[from, to)`.
 connect_trace_lines <- function(
   client,
   guid,
@@ -119,14 +127,13 @@ connect_trace_lines <- function(
 ) {
   lines <- character()
   offset <- 0
-  version <- NULL
   repeat {
     resp <- tryCatch(
       connect_req(client, "content", guid, "traces") |>
         httr2::req_url_query(
           limit = page_size,
           offset = offset,
-          from = connect_window_param(from, -3600),
+          from = connect_window_param(from, connect_from_pad),
           to = connect_window_param(to, 1)
         ) |>
         httr2::req_perform(),
@@ -139,31 +146,25 @@ connect_trace_lines <- function(
         client, guid, from, page_size, call
       ))
     }
-    version <- version %||% parse_connect_version(
-      httr2::resp_header(resp, "Server")
-    )
     page <- resp_trace_lines(resp)
     lines <- c(lines, page)
     total <- suppressWarnings(
-      as.integer(httr2::resp_header(resp, "X-Total-Count"))
+      as.integer(httr2::resp_header(resp, "X-Total-Count", default = NA))
     )
     offset <- offset + length(page)
-    if (
-      !is.null(version) && version < numeric_version("2026.07.0") &&
-        length(lines) > 0 && !is.null(enough) && enough(lines)
-    ) {
-      return(lines)
+    # The job stores hold only spans from before Connect 2026.07, which are
+    # older than every span in the `traces` store.
+    if (length(lines) > 0 && !is.null(enough) && enough(lines)) {
+      return(unique(lines))
     }
     if (length(page) == 0 || is.na(total) || offset >= total) {
       break
     }
   }
   # Connect 2026.07 moved new traces without migrating the per-job files.
-  if (is.null(version) || version >= numeric_version("2026.07.0")) {
-    lines <- connect_job_trace_lines(
-      client, guid, from, page_size, call, lines
-    )
-  }
+  lines <- connect_job_trace_lines(
+    client, guid, from, page_size, call, lines
+  )
   unique(lines)
 }
 
@@ -175,14 +176,27 @@ connect_job_trace_lines <- function(
   call,
   lines = character()
 ) {
-  jobs <- tryCatch(
+  resp <- tryCatch(
     connect_req(client, "content", guid, "jobs") |>
-      httr2::req_perform() |>
-      httr2::resp_body_json(),
+      httr2::req_perform(),
     httr2_http_401 = function(err) trace_access_abort(err, call),
-    httr2_http_403 = function(err) trace_access_abort(err, call)
+    httr2_http_403 = function(err) trace_access_abort(err, call),
+    httr2_http_404 = function(err) trace_missing_abort(err, client, guid, call)
   )
-  job_keys <- vapply(jobs, function(job) job$key, character(1))
+  jobs <- tryCatch(httr2::resp_body_json(resp), error = function(err) NULL)
+  # Skipping a job Connect lists would leave its traces out of the read
+  # without a sign, so a list that cannot be read fails it instead.
+  if (!is_connect_job_list(jobs)) {
+    cli::cli_abort(
+      c(
+        "Posit Connect returned an unexpected list of jobs.",
+        i = "{.url {client$server}} did not answer with a list of jobs, each
+             with a key, for content {.val {guid}}."
+      ),
+      call = call
+    )
+  }
+  job_keys <- vapply(jobs, function(job) job[["key"]], character(1))
   offsets <- integer(length(job_keys))
   max_active <- 20
 
@@ -222,7 +236,7 @@ connect_job_trace_lines <- function(
       page <- resp_trace_lines(resp)
       lines <- c(lines, page)
       total <- suppressWarnings(
-        as.integer(httr2::resp_header(resp, "X-Total-Count"))
+        as.integer(httr2::resp_header(resp, "X-Total-Count", default = NA))
       )
       offset <- offsets[[i]] + length(page)
       if (length(page) > 0 && !is.na(total) && offset < total) {
@@ -234,6 +248,13 @@ connect_job_trace_lines <- function(
     offsets <- next_offsets
   }
   lines
+}
+
+is_connect_job_list <- function(jobs) {
+  is.list(jobs) && is.null(names(jobs)) &&
+    all(vapply(jobs, function(job) {
+      is.list(job) && rlang::is_string(job[["key"]])
+    }, logical(1)))
 }
 
 connect_job_trace_req <- function(
@@ -249,7 +270,7 @@ connect_job_trace_req <- function(
     httr2::req_url_query(
       limit = page_size,
       offset = offset,
-      since = connect_window_param(from, -3600)
+      since = connect_window_param(from, connect_from_pad)
     ) |>
     httr2::req_throttle(capacity = max_active, fill_time_s = 0.5)
 }
@@ -274,6 +295,36 @@ parse_connect_version <- function(x) {
   }
   numeric_version(version[[2]])
 }
+
+# The first Connect whose content traces API is public. Older servers have
+# only internal trace endpoints, whose storage changed between releases.
+connect_minimum_version <- "2026.09.0"
+
+# The settings endpoint is internal, so a failed request or a missing version
+# lets the read go ahead.
+check_connect_read_version <- function(client, call = rlang::caller_env()) {
+  settings <- connect_tracing_server_settings(client)
+  version <- parse_connect_version(settings$version)
+  if (!is.null(version) && version < numeric_version(connect_minimum_version)) {
+    cli::cli_abort(
+      c(
+        paste0(
+          "This server is running Connect ",
+          settings$version,
+          ", but reading trajectories requires Connect >= ",
+          connect_minimum_version,
+          "."
+        ),
+        i = "Please ask your server administrator to upgrade."
+      ),
+      call = call
+    )
+  }
+  invisible(NULL)
+}
+
+# The seconds `from` is padded by.
+connect_from_pad <- -3600
 
 # Connect silently ignores timestamps it can't parse, including any without
 # an explicit timezone, so always format the query bounds here. The exact
@@ -311,6 +362,21 @@ trace_access_abort <- function(err, call) {
       i = "Reading traces requires editor access: the {.envvar
            CONNECT_API_KEY} user must own the content or be a collaborator.
            See the {.arg share_with} argument of {.fn commons}."
+    ),
+    parent = err,
+    call = call
+  )
+}
+
+# The traces endpoint answered 404 too, or a read would not reach the jobs
+# endpoint on a server that has it, so the GUID is not on this server.
+trace_missing_abort <- function(err, client, guid, call) {
+  cli::cli_abort(
+    c(
+      "Can't find this content on Posit Connect.",
+      i = "{.url {client$server}} has no content {.val {guid}}.",
+      i = "Check the GUID, or pass the content's URL
+           ({.code <server>/content/<guid>/})."
     ),
     parent = err,
     call = call

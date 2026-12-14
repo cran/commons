@@ -177,6 +177,31 @@ test_that("callouts keep their Markdown", {
   expect_match(html, "<strong>samples</strong>", fixed = TRUE)
 })
 
+test_that("adjacent cells share one code fold", {
+  fold <- function(code) {
+    markdown_fragment_html(paste0(
+      "\n<details class=\"commons-code\"><summary>Code</summary>\n\n```r\n",
+      code,
+      "\n```\n\n</details>\n\n"
+    ))
+  }
+  html <- merge_code_folds(c(
+    fold("a <- 1"),
+    fold("b <- c(\"</details>\", \"\\\\s\\n\\\\U\")"),
+    paste0(fold("c"), "<p>out</p>\n"),
+    fold("d"),
+    "<p>prose</p>\n",
+    fold("e")
+  ))
+  expect_length(html, 6)
+  expect_length(gregexpr("<pre>", html[[1]], fixed = TRUE)[[1]], 3)
+  expect_match(html[[1]], "&lt;/details&gt;&quot;, &quot;\\\\s\\n\\\\U&quot;", fixed = TRUE)
+  expect_identical(html[[2]], "")
+  expect_identical(html[[3]], "<p>out</p>\n")
+  expect_identical(html[[4]], fold("d"))
+  expect_identical(html[[6]], fold("e"))
+})
+
 test_that("an edit that breaks the frontmatter makes no version", {
   store <- new_artifact_store(resolve_input = function(method, args) NULL)
   wait_for_promise(
@@ -711,6 +736,62 @@ test_that("a restored document renders when it's first needed", {
   expect_length(artifact$versions, 2)
   expect_match(paste(artifact$html, collapse = ""), "Second.", fixed = TRUE)
   expect_true(file.exists(file.path(artifact_latest_dir(artifact), "report.qmd")))
+})
+
+test_that("a restored document's link shows the thumbnail it was saved with", {
+  png <- "data:image/png;base64,iVBORw0KGgo="
+  values <- list(
+    doc = list(
+      title = "Doc",
+      sources = list("---\ntitle: Doc\n---\nBody.\n"),
+      thumbnail = png
+    )
+  )
+  store <- new_artifact_store(resolve_input = function(method, args) NULL)
+  events <- list()
+  store$listener <- function(event) events[[length(events) + 1L]] <<- event
+
+  # As shinychat saves and reads app values.
+  artifact_store_restore(
+    store,
+    jsonlite::fromJSON(jsonlite::toJSON(values, auto_unbox = TRUE), simplifyVector = FALSE)
+  )
+
+  expect_identical(events, list(list(type = "thumbnail", id = "doc", src = png)))
+  expect_identical(artifact_store_values(store), values)
+  artifact <- artifact_get(store, "doc")
+  expect_identical(artifact_select_event(artifact)$thumbnail, png)
+  wait_for_promise(artifact$rendered)
+})
+
+test_that("documents restored from turns take a thumbnail saved from the same version", {
+  png <- "data:image/png;base64,iVBORw0KGgo="
+  agent <- test_agent()
+  store <- agent$artifact_store()
+  events <- list()
+  store$listener <- function(event) events[[length(events) + 1L]] <<- event
+
+  # As shinychat restores a conversation: its turns, then its saved values.
+  agent$set_turns(list(
+    ellmer::UserTurn(list(ellmer::ContentText("Write them."))),
+    ellmer::AssistantTurn(list(ellmer::ContentText(paste0(
+      "<artifact id=\"doc\" title=\"Doc\">\nFirst.\n</artifact>\n",
+      "<artifact id=\"other\" title=\"Other\">\nRewritten.\n</artifact>"
+    ))))
+  ))
+  artifact_store_restore(store, list(
+    doc = list(title = "Doc", sources = list("\nFirst.\n"), thumbnail = png),
+    other = list(title = "Other", sources = list("\nOriginal.\n"), thumbnail = png),
+    bad = list(title = "Bad", sources = list("\nBad.\n"), thumbnail = "https://example.com/x.png")
+  ))
+
+  thumbnails <- Filter(function(event) identical(event$type, "thumbnail"), events)
+  expect_identical(thumbnails, list(list(type = "thumbnail", id = "doc", src = png)))
+  values <- artifact_store_values(store)
+  expect_identical(values$doc$thumbnail, png)
+  expect_identical(values$other$sources, list("\nRewritten.\n"))
+  expect_null(values$other$thumbnail)
+  expect_null(values$bad$thumbnail)
 })
 
 test_that("keeping some turns keeps the documents they wrote, as of then", {
